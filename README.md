@@ -28,6 +28,22 @@ cd tomato-live
 | Two-order routes, surge and throttling | [routing.py](routing.py), [dispatch.py](dispatch.py), [limits.py](limits.py) |
 | Concurrency and load | [test_live.py](test_live.py), [simulate.py](simulate.py), [benchmark.py](benchmark.py) |
 
+## Feature status
+
+| Requirement | Status | How to verify |
+| --- | --- | --- |
+| M1 · JWT roles, validation and errors | Implemented | Seed actors below and try an order with a different customer's token |
+| M2 · Order lifecycle and idempotency | Implemented | Repeat a create request with the same key, then change the total |
+| M3 · Rider positions | Implemented | R-tree index with a 60-second freshness cutoff |
+| M4 · Async dispatch | Implemented | Run `python smoke.py --expire` for a 30-second handoff and rejected late claim |
+| M5 · Live tracking | Implemented | The smoke test reads SSE updates through delivery |
+| M6 · Signed payments | Implemented for the mock provider | Integration tests exercise bad signatures, amount mismatch and replay |
+| M7 · Support | Implemented for two intents | `get_tracking` and `classify_delay` return current data and an observable delay stage |
+| G1 and G2 · Race tests and simulation | Implemented | Run `python -m unittest -v` and `python benchmark.py --orders 200` |
+| Bonuses · Route batching, surge and rate limits | Implemented | Two-order advisory routes, 5–8 km matching and per-client token buckets |
+
+The [architecture notes](ARCHITECTURE.md) describe trade-offs. The free deployment can sleep and lose local data. Continuous availability and the 50,000-order daily target have not been verified.
+
 ## Run locally on Windows
 
 From the project directory in PowerShell, with Python 3.12 installed, run
@@ -41,6 +57,45 @@ py -3.12 -m venv .venv
 On macOS or Linux use `python3.12 -m venv .venv`, then `.venv/bin/python -m pip install -r requirements.txt` and `.venv/bin/python local.py`.
 
 Open [Swagger UI](http://127.0.0.1:8000/docs) or [OpenAPI JSON](http://127.0.0.1:8000/openapi.json). The local launcher enables evaluation and generates a fresh JWT key each start unless one is supplied. Old tokens expire on key rotation. The database defaults to tomato.db. Set DB to a new file path to isolate each simulation.
+
+## Environment setup
+
+[.env.example](.env.example) documents every application setting. For Docker Compose, copy the template to `.env` with `Copy-Item .env.example .env` on Windows or `cp .env.example .env` on Linux and macOS. Generate a key with `python -c "import secrets; print(secrets.token_hex(32))"` and paste only its output after `JWT_SECRET=` in the private copy. Start with `docker compose up --build`.
+
+| Variable | Purpose |
+| --- | --- |
+| `JWT_SECRET` | Private signing key. Use at least 32 random bytes. Never use the mock webhook key here. |
+| `ENABLE_EVAL` | Set to `1` to enable synthetic actor creation. Leave disabled outside evaluation. |
+| `WEBHOOK_SECRET` | The competition's published test value is for mock payments only. |
+| `DB` | SQLite file path. Native default is `tomato.db`. Docker uses `/data/tomato.db`. |
+
+The native launcher `local.py` reads the process environment and supplies demo defaults. It does not load a .env file. Compose reads the signing key from .env and sets the remaining demo settings through the container configuration.
+
+## Test logins
+
+There are no shared passwords or permanent test tokens. Open [Swagger UI](https://tomato-live-dispatch-4emj.onrender.com/docs), select **POST /api/eval/actors**, click **Try it out**, paste this body and click **Execute**.
+
+```json
+{
+  "riders": 2,
+  "restaurants": 1,
+  "customers": 2,
+  "near": {"lat": 21.1458, "lng": 79.0882},
+  "rider_capacity": 2
+}
+```
+
+Copy one token into **Authorize** without the Bearer prefix. Log out in Swagger before switching roles. For command-line clients send the header `Authorization: Bearer <token>`. Tokens expire after 24 hours and become invalid after key rotation. Reseed after a database reset.
+
+| Role | Credential source | Suggested check |
+| --- | --- | --- |
+| Customer | `customers[0].token` | Create an order using `restaurants[0].id`, then read and track it |
+| Second customer | `customers[1].token` | Reading the first customer's order should return 403 |
+| Restaurant | `restaurants[0].token` | Accept the paid order and mark it READY |
+| Rider | `riders[i].token` with the same entry's ID | Ping every five seconds, poll offers, accept, pick up and deliver |
+| Admin | Local operator runs `docker compose exec tomato python auth.py` | Read `GET /api/admin/dispatch` on that local server |
+
+Admin tokens are intentionally excluded from public seeding. For a complete demo including the signed webhook, run the smoke script below against a fresh local server.
 
 ## Tests and load simulation
 
@@ -91,8 +146,15 @@ All paths below start with /api. Use JSON requests. Errors follow `{"error":{"co
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the transaction boundaries, retry policy, ETA assumptions and known failure modes.
 
-## Optional Docker setup
+## Deployment notes
 
-Generate a key once in a new directory with `python -c "import secrets; print('JWT_SECRET='+secrets.token_hex(32))" > .env` using a UTF-8 shell, then run `docker compose up --build`. The named volume stores the database. The service binds to loopback. To mint a 24-hour admin JWT run `docker compose exec tomato python auth.py`, or use python auth.py with the same JWT_SECRET as a native server. Keep the key private.
+Compose binds to loopback and uses a named volume. For a native server with exported environment settings, run `python -m uvicorn main:app --workers 1`. Keep a single instance for in-memory SSE delivery. A real payment service would need trusted pricing, private credentials and refund handling.
 
-Both local configurations use WEBHOOK_SECRET=whsec_aiopen_r2_test for mock evaluation only. For manual configuration supply JWT_SECRET (at least 32 random bytes), WEBHOOK_SECRET, DB and optionally ENABLE_EVAL=1. Start with `python -m uvicorn main:app --workers 1`. Keep a single instance for in-memory SSE fan-out. Do not expose evaluation credentials or actor creation to real users. Production would require trusted account provisioning and pricing, real payment and refund handling, HTTPS, and shared event delivery before scaling across processes.
+## AI usage log
+
+| Stage | Assistance used | Verification or limitation |
+| --- | --- | --- |
+| Development | ChatGPT Codex worked from the competition brief and an existing project archive. It inspected the implementation and wrote code for routing, surge handling, operations endpoints and API schemas. | See [source and history](https://github.com/Coader2003/tomato-live/commits/main/). |
+| Testing | Codex expanded the integration tests, wrote the benchmark audit and smoke script, and ran local tests and a live synthetic order. | See the measurements above and [GitHub Actions](https://github.com/Coader2003/tomato-live/actions). |
+| Delivery | Codex prepared the Docker and Render setup, published the repository, deployed the service and drafted these documents. | The hosted environment is a temporary evaluation instance. |
+| Runtime support | The service uses an offline two-intent classifier and two read-only tools. | No external generative model is called. Answers describe recorded facts and cannot establish unobserved causes. |
